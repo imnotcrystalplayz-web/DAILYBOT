@@ -1,6 +1,6 @@
 
 const DISCORD_API = "https://discord.com/api/v10";
-const VERSION = "DB-1.0";
+const VERSION = "DB-1.1";
 
 const REWARDS = {
   daily: 86400000,
@@ -24,6 +24,14 @@ function json(data, status = 200) {
 }
 
 function hexToBytes(hex) {
+  if (
+    typeof hex !== "string" ||
+    !/^[0-9a-f]+$/i.test(hex) ||
+    hex.length % 2 !== 0
+  ) {
+    throw new Error("Invalid hexadecimal value.");
+  }
+
   return new Uint8Array(
     hex.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
   );
@@ -33,7 +41,7 @@ async function verifyDiscord(request, body, publicKey) {
   const signature = request.headers.get("X-Signature-Ed25519");
   const timestamp = request.headers.get("X-Signature-Timestamp");
 
-  if (!signature || !timestamp) return false;
+  if (!signature || !timestamp || !publicKey) return false;
 
   try {
     const key = await crypto.subtle.importKey(
@@ -45,7 +53,7 @@ async function verifyDiscord(request, body, publicKey) {
     );
 
     return await crypto.subtle.verify(
-      { name: "Ed25519" },
+      "Ed25519",
       key,
       hexToBytes(signature),
       new TextEncoder().encode(timestamp + body)
@@ -64,6 +72,10 @@ function reply(content) {
     }
   };
 }
+
+// ------------------------------------
+// DATABASE CONNECTION
+// ------------------------------------
 
 function getDatabase(env) {
   const id = env.DAILY_DB.idFromName("dailybot-main");
@@ -88,6 +100,10 @@ async function db(env, action, data = {}) {
 
   return result;
 }
+
+// ------------------------------------
+// SLASH COMMANDS
+// ------------------------------------
 
 function getCommands() {
   const commands = [];
@@ -129,6 +145,10 @@ function getCommands() {
   return commands;
 }
 
+// ------------------------------------
+// COMMAND REGISTRATION
+// ------------------------------------
+
 async function registerCommands(env) {
   const commands = getCommands();
 
@@ -152,6 +172,10 @@ async function registerCommands(env) {
 
   return result;
 }
+
+// ------------------------------------
+// TIME FORMATTING
+// ------------------------------------
 
 function formatTime(milliseconds) {
   let seconds = Math.ceil(milliseconds / 1000);
@@ -181,31 +205,48 @@ function formatTime(milliseconds) {
     " and " + parts[parts.length - 1];
 }
 
-async function creditTokenBot(env, userId, amount, reward, idempotencyKey) {
-  if (!env.TOKENBOT_API_URL || !env.TOKENBOT_API_KEY) {
-    throw new Error("TokenBot API is not configured.");
+// ------------------------------------
+// TOKENBOT CREDIT API
+// ------------------------------------
+
+async function creditTokenBot(
+  env,
+  userId,
+  amount,
+  reward,
+  idempotencyKey
+) {
+  if (!env.TOKENBOT || !env.TOKENBOT_API_KEY) {
+    throw new Error("TokenBot Service Binding or API key is missing.");
   }
 
   let response;
 
   try {
-    response = await fetch(env.TOKENBOT_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${env.TOKENBOT_API_KEY}`,
-        "Idempotency-Key": idempotencyKey
-      },
-      body: JSON.stringify({
-        user_id: userId,
-        amount,
-        reason: `${reward} reward from DailyBot`,
-        source: "DailyBot",
-        idempotency_key: idempotencyKey
-      })
-    });
+    response = await env.TOKENBOT.fetch(
+      "https://tokenbot/api/credit",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${env.TOKENBOT_API_KEY}`,
+          "Idempotency-Key": idempotencyKey
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          amount,
+          reason: `${reward} reward from DailyBot`,
+          source: "DailyBot",
+          idempotency_key: idempotencyKey
+        })
+      }
+    );
   } catch (error) {
-    console.error("[TokenBot API] Fetch failed:", error.message);
+    console.error(
+      "[TokenBot API] Service Binding failed:",
+      error.message
+    );
+
     throw error;
   }
 
@@ -222,7 +263,11 @@ async function creditTokenBot(env, userId, amount, reward, idempotencyKey) {
     throw new Error("TokenBot returned invalid JSON.");
   }
 
-  if (!response.ok || result.ok === false || result.success === false) {
+  if (
+    !response.ok ||
+    result.ok === false ||
+    result.success === false
+  ) {
     throw new Error(
       result.error || "TokenBot could not credit the reward."
     );
@@ -231,13 +276,20 @@ async function creditTokenBot(env, userId, amount, reward, idempotencyKey) {
   return result;
 }
 
+// ------------------------------------
+// COMMAND HANDLER
+// ------------------------------------
+
 async function handleCommand(interaction, env) {
   const command = interaction.data.name;
+
   const userId = interaction.member?.user?.id ||
     interaction.user?.id;
 
   const roles = interaction.member?.roles || [];
   const isHandler = roles.includes(env.TOKEN_HANDLER_ROLE_ID);
+
+  // SET REWARDS
 
   if (command.startsWith("set")) {
     if (!isHandler) {
@@ -266,6 +318,8 @@ async function handleCommand(interaction, env) {
       `The ${reward} reward has been updated to ${amount.toLocaleString()} tokens.`
     );
   }
+
+  // CLAIM REWARDS
 
   if (command === "claim") {
     const reward = interaction.data.options?.[0]?.value;
@@ -318,19 +372,20 @@ async function handleCommand(interaction, env) {
       return reply(
         `Successfully claimed your ${reward} reward of ${amount.toLocaleString()} tokens!`
       );
-    } catch (error) {
-      console.error("[CLAIM ERROR]", error.message, error.stack);
 
-      await db(env, "release", {
-        userId,
-        reward,
-        idempotencyKey: reservation.idempotencyKey
-      }).catch(releaseError => {
-        console.error("[RELEASE ERROR]", releaseError.message);
-      });
+    } catch (error) {
+      console.error(
+        "[CLAIM ERROR]",
+        error.message,
+        error.stack
+      );
+
+      // Keep the reservation.
+      // A retry will reuse the same idempotency key.
+      // This prevents accidental duplicate credits.
 
       return reply(
-        "Your reward could not be processed. Your cooldown has not been used. Please try again later."
+        "Your reward could not be confirmed yet. Please try again shortly."
       );
     }
   }
@@ -338,9 +393,15 @@ async function handleCommand(interaction, env) {
   return reply("Unknown command.");
 }
 
+// ------------------------------------
+// MAIN WORKER
+// ------------------------------------
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    // HEALTH CHECK
 
     if (url.pathname === "/health") {
       return json({
@@ -350,6 +411,8 @@ export default {
       });
     }
 
+    // VERSION CHECK
+
     if (url.pathname === "/version") {
       return json({
         version: VERSION,
@@ -358,12 +421,15 @@ export default {
       });
     }
 
+    // REGISTER COMMANDS
+
     if (url.pathname === "/register") {
       if (request.method !== "POST") {
         return json({ error: "POST required." }, 405);
       }
 
       if (
+        !env.SETUP_SECRET ||
         request.headers.get("Authorization") !==
         `Bearer ${env.SETUP_SECRET}`
       ) {
@@ -379,11 +445,17 @@ export default {
           registered: commands.length,
           commands: commands.map(command => command.name)
         });
+
       } catch (error) {
         console.error("[REGISTER ERROR]", error.message);
-        return json({ error: error.message }, 500);
+
+        return json({
+          error: error.message
+        }, 500);
       }
     }
+
+    // DISCORD INTERACTIONS
 
     if (url.pathname !== "/interactions") {
       return json({ error: "Not found." }, 404);
@@ -402,7 +474,9 @@ export default {
     );
 
     if (!valid) {
-      return json({ error: "Invalid Discord signature." }, 401);
+      return json({
+        error: "Invalid Discord signature."
+      }, 401);
     }
 
     let interaction;
@@ -413,22 +487,42 @@ export default {
       return json({ error: "Invalid JSON." }, 400);
     }
 
+    // DISCORD PING
+
     if (interaction.type === 1) {
       return json({ type: 1 });
     }
 
+    // APPLICATION COMMAND
+
     if (interaction.type === 2) {
       try {
-        return json(await handleCommand(interaction, env));
+        return json(
+          await handleCommand(interaction, env)
+        );
+
       } catch (error) {
-        console.error("[INTERACTION ERROR]", error.message, error.stack);
-        return json(reply("An unexpected error occurred. Please try again."));
+        console.error(
+          "[INTERACTION ERROR]",
+          error.message,
+          error.stack
+        );
+
+        return json(
+          reply("An unexpected error occurred. Please try again.")
+        );
       }
     }
 
-    return json({ error: "Unsupported interaction." }, 400);
+    return json({
+      error: "Unsupported interaction."
+    }, 400);
   }
 };
+
+// ------------------------------------
+// DAILY DATABASE
+// ------------------------------------
 
 export class DailyDatabase {
   constructor(state, env) {
@@ -477,6 +571,8 @@ export class DailyDatabase {
     const data = await request.json();
 
     try {
+      // GET CONFIGURATION
+
       if (action === "config") {
         const rewards = {};
 
@@ -486,12 +582,30 @@ export class DailyDatabase {
           rewards[row.reward] = row.amount;
         }
 
-        return json({ ok: true, rewards });
+        return json({
+          ok: true,
+          rewards
+        });
       }
+
+      // SET REWARD
 
       if (action === "set") {
         if (!Object.hasOwn(DEFAULTS, data.reward)) {
-          return json({ ok: false, error: "Invalid reward." }, 400);
+          return json({
+            ok: false,
+            error: "Invalid reward."
+          }, 400);
+        }
+
+        if (
+          !Number.isSafeInteger(data.amount) ||
+          data.amount <= 0
+        ) {
+          return json({
+            ok: false,
+            error: "Invalid reward amount."
+          }, 400);
         }
 
         this.sql.exec(
@@ -502,6 +616,8 @@ export class DailyDatabase {
 
         return json({ ok: true });
       }
+
+      // RESERVE CLAIM
 
       if (action === "reserve") {
         const { userId, reward, now, cooldown } = data;
@@ -533,8 +649,14 @@ export class DailyDatabase {
         )][0];
 
         if (existing && now - existing.started_at < 120000) {
-          return json({ ok: true, status: "pending" });
+          return json({
+            ok: true,
+            status: "pending"
+          });
         }
+
+        // Reuse the previous key after a timeout.
+        // This protects against duplicate credits.
 
         const idempotencyKey = existing
           ? existing.idempotency_key
@@ -557,6 +679,8 @@ export class DailyDatabase {
         });
       }
 
+      // COMMIT CLAIM
+
       if (action === "commit") {
         const pending = [...this.sql.exec(
           `SELECT idempotency_key FROM pending
@@ -565,26 +689,36 @@ export class DailyDatabase {
           data.reward
         )][0];
 
-        if (!pending || pending.idempotency_key !== data.idempotencyKey) {
-          return json({ ok: false, error: "Claim reservation expired." }, 409);
+        if (
+          !pending ||
+          pending.idempotency_key !== data.idempotencyKey
+        ) {
+          return json({
+            ok: false,
+            error: "Claim reservation expired."
+          }, 409);
         }
 
         this.sql.exec(
           `INSERT OR REPLACE INTO claims
-           (user_id, reward, claimed_at) VALUES (?, ?, ?)`,
+           (user_id, reward, claimed_at)
+           VALUES (?, ?, ?)`,
           data.userId,
           data.reward,
           data.claimedAt
         );
 
         this.sql.exec(
-          `DELETE FROM pending WHERE user_id = ? AND reward = ?`,
+          `DELETE FROM pending
+           WHERE user_id = ? AND reward = ?`,
           data.userId,
           data.reward
         );
 
         return json({ ok: true });
       }
+
+      // RELEASE CLAIM
 
       if (action === "release") {
         this.sql.exec(
@@ -598,10 +732,22 @@ export class DailyDatabase {
         return json({ ok: true });
       }
 
-      return json({ ok: false, error: "Unknown database action." }, 404);
+      return json({
+        ok: false,
+        error: "Unknown database action."
+      }, 404);
+
     } catch (error) {
-      console.error("[DATABASE ERROR]", error.message, error.stack);
-      return json({ ok: false, error: error.message }, 500);
+      console.error(
+        "[DATABASE ERROR]",
+        error.message,
+        error.stack
+      );
+
+      return json({
+        ok: false,
+        error: error.message
+      }, 500);
     }
   }
 }

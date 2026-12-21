@@ -5,6 +5,22 @@
   "main": "worker.js",
   "compatibility_date": "2026-12-21",
 
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DAILY_DB",
+        "class_name": "DailyDatabase"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DailyDatabase"]
+    }
+  ],
+
   "vars": {
     "DISCORD_PUBLIC_KEY": "1262ed42665c4931a2a1f1c34bbc2b3691f5eeb1417b7dc553e7f6721ad2e26d",
     "DISCORD_APPLICATION_ID": "1584416889432440943",

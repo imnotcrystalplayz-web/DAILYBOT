@@ -1,0 +1,15 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dailybot",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-21",
+
+  "vars": {
+    "DISCORD_PUBLIC_KEY": "1262ed42665c4931a2a1f1c34bbc2b3691f5eeb1417b7dc553e7f6721ad2e26d",
+    "DISCORD_APPLICATION_ID": "1584416889432440943",
+    "GUILD_ID": "1584210524151873538",
+    "TOKEN_HANDLER_ROLE_ID": "1584211381043855513",
+    "OWNER_ID": "1360517033984262148"
+  }
+}

@@ -186,26 +186,46 @@ async function creditTokenBot(env, userId, amount, reward, idempotencyKey) {
     throw new Error("TokenBot API is not configured.");
   }
 
-  const response = await fetch(env.TOKENBOT_API_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${env.TOKENBOT_API_KEY}`,
-      "Idempotency-Key": idempotencyKey
-    },
-    body: JSON.stringify({
-      user_id: userId,
-      amount,
-      reason: `${reward} reward from DailyBot`,
-      source: "DailyBot",
-      idempotency_key: idempotencyKey
-    })
-  });
+  let response;
 
-  const result = await response.json().catch(() => ({}));
+  try {
+    response = await fetch(env.TOKENBOT_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${env.TOKENBOT_API_KEY}`,
+        "Idempotency-Key": idempotencyKey
+      },
+      body: JSON.stringify({
+        user_id: userId,
+        amount,
+        reason: `${reward} reward from DailyBot`,
+        source: "DailyBot",
+        idempotency_key: idempotencyKey
+      })
+    });
+  } catch (error) {
+    console.error("[TokenBot API] Fetch failed:", error.message);
+    throw error;
+  }
+
+  const responseText = await response.text();
+
+  console.log("[TokenBot API] HTTP Status:", response.status);
+  console.log("[TokenBot API] Response:", responseText);
+
+  let result;
+
+  try {
+    result = JSON.parse(responseText);
+  } catch {
+    throw new Error("TokenBot returned invalid JSON.");
+  }
 
   if (!response.ok || result.ok === false || result.success === false) {
-    throw new Error(result.error || "TokenBot could not credit the reward.");
+    throw new Error(
+      result.error || "TokenBot could not credit the reward."
+    );
   }
 
   return result;
@@ -226,7 +246,6 @@ async function handleCommand(interaction, env) {
 
     const reward = command.slice(3);
     const rawAmount = interaction.data.options?.[0]?.value;
-
     const amount = Number(rawAmount);
 
     if (
@@ -300,11 +319,15 @@ async function handleCommand(interaction, env) {
         `Successfully claimed your ${reward} reward of ${amount.toLocaleString()} tokens!`
       );
     } catch (error) {
+      console.error("[CLAIM ERROR]", error.message, error.stack);
+
       await db(env, "release", {
         userId,
         reward,
         idempotencyKey: reservation.idempotencyKey
-      }).catch(() => {});
+      }).catch(releaseError => {
+        console.error("[RELEASE ERROR]", releaseError.message);
+      });
 
       return reply(
         "Your reward could not be processed. Your cooldown has not been used. Please try again later."
@@ -357,6 +380,7 @@ export default {
           commands: commands.map(command => command.name)
         });
       } catch (error) {
+        console.error("[REGISTER ERROR]", error.message);
         return json({ error: error.message }, 500);
       }
     }
@@ -396,7 +420,8 @@ export default {
     if (interaction.type === 2) {
       try {
         return json(await handleCommand(interaction, env));
-      } catch {
+      } catch (error) {
+        console.error("[INTERACTION ERROR]", error.message, error.stack);
         return json(reply("An unexpected error occurred. Please try again."));
       }
     }
@@ -575,6 +600,7 @@ export class DailyDatabase {
 
       return json({ ok: false, error: "Unknown database action." }, 404);
     } catch (error) {
+      console.error("[DATABASE ERROR]", error.message, error.stack);
       return json({ ok: false, error: error.message }, 500);
     }
   }
